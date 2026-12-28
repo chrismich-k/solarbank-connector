@@ -1,12 +1,11 @@
 import asyncio
-import json
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
 from solarbank_connector.anker import to_day
-from solarbank_connector.energy import LOCAL, METERS, Counters
-from solarbank_connector.sync import State, sync
+from solarbank_connector.energy import LOCAL, METERS
+from solarbank_connector.sync import NoStart, sync
 
 START = date(2026, 3, 27)  # summer time starts on the 29th
 
@@ -44,36 +43,46 @@ class App:
     def __init__(self):
         self.stored = {meter: {} for meter in METERS}
         self.fails = False
+        self.rejects = 0
+
+    def last(self, until=None):
+        return {
+            meter: max(before)
+            for meter, states in self.stored.items()
+            if (
+                before := [
+                    (at, e)
+                    for at, e in states.items()
+                    if until is None or at <= until
+                ]
+            )
+        }
 
     def send(self, readings):
         if self.fails:
             raise OSError
         for meter, states in readings.items():
             for at, energy in states:
-                assert self.stored[meter].setdefault(at, energy) == energy
+                assert at not in self.stored[meter], "sent twice"
+                self.stored[meter][at] = energy
             values = [e for _, e in sorted(self.stored[meter].items())]
             assert values == sorted(values)
-        return 0
+        return self.rejects
 
 
 @pytest.fixture
-def file(tmp_path):
-    zero = dict.fromkeys(METERS, 0.0)
-    State(START, Counters(dict(zero), dict(zero))).save(tmp_path / "seed")
-    return tmp_path / "state.json"
+def app():
+    return App()
 
 
-def run(file, app, now):
+def run(app, now, start=START):
     now = now.astimezone(LOCAL)
 
     async def fetch(day):
         over = day < now.date()
         return cloud(day, 1440 if over else now.hour * 60 + now.minute)
 
-    state = State.load(file, file.parent / "seed")
-    return asyncio.run(
-        sync(state, now, fetch, app.send, lambda s: s.save(file))
-    )
+    return asyncio.run(sync(app, now, fetch, start))
 
 
 def expected(days):
@@ -89,69 +98,86 @@ def expected(days):
 
 
 @pytest.mark.parametrize("hours", [1, 5, 31, 200])
-def test_totals_do_not_depend_on_the_runs(file, hours):
-    app = App()
+def test_totals_do_not_depend_on_the_runs(app, hours):
     now = datetime(2026, 3, 27, 0, 23, tzinfo=LOCAL).astimezone(UTC)
     end = datetime(2026, 4, 3, 3, 0, tzinfo=LOCAL)
     while now < end:
-        run(file, app, now)
+        run(app, now)
         now += timedelta(hours=hours)
-    run(file, app, end)
+    run(app, end)
     midnight = datetime(2026, 4, 3, tzinfo=LOCAL).astimezone(UTC)
     for meter, energy in expected(7).items():
-        assert app.stored[meter][midnight] == pytest.approx(energy, abs=0.002)
+        # the app rounds to 1 Wh, once a day
+        assert app.stored[meter][midnight] == pytest.approx(energy, abs=0.004)
 
 
-def test_repeats_what_was_not_sent(file):
-    app = App()
+def test_catches_up_after_a_failure(app):
     now = datetime(2026, 3, 27, 12, 23, tzinfo=LOCAL)
     app.fails = True
     with pytest.raises(OSError):
-        run(file, app, now)
-    unsent = json.loads(file.read_text())["unsent"]
-    assert unsent["production"]
+        run(app, now)
     app.fails = False
-    run(file, app, now + timedelta(hours=1))
-    for at, energy in unsent["production"]:
-        assert app.stored["production"][datetime.fromisoformat(at)] == energy
-    assert not json.loads(file.read_text())["unsent"]
+    run(app, now)
+    once = dict(app.stored["production"])
+    run(app, now)
+    assert app.stored["production"] == once
+    assert max(once) == datetime(2026, 3, 27, 12, 0, tzinfo=LOCAL)
 
 
-def test_waits_for_the_end_of_yesterday(file):
-    app = App()
-    run(file, app, datetime(2026, 3, 28, 1, 23, tzinfo=LOCAL))
-    assert not app.stored["production"]
-    run(file, app, datetime(2026, 3, 28, 2, 23, tzinfo=LOCAL))
+def test_waits_for_the_end_of_yesterday(app):
+    run(app, datetime(2026, 3, 28, 1, 23, tzinfo=LOCAL))
+    start = datetime(2026, 3, 27, tzinfo=LOCAL)
+    assert app.stored["production"] == {start: 0.0}
+    run(app, datetime(2026, 3, 28, 2, 23, tzinfo=LOCAL))
     assert datetime(2026, 3, 27, 23, tzinfo=UTC) in app.stored["production"]
 
 
-def test_leaves_out_the_newest_values(file):
-    app = App()
-    run(file, app, datetime(2026, 3, 27, 12, 23, tzinfo=LOCAL))
-    newest = max(app.stored["production"])
-    assert newest == datetime(2026, 3, 27, 12, 0, tzinfo=LOCAL)
+def test_needs_a_start_only_without_readings(app):
+    now = datetime(2026, 3, 28, 12, 0, tzinfo=LOCAL)
+    for start in (None, date(2026, 3, 29)):
+        with pytest.raises(NoStart):
+            run(app, now, start)
+    run(app, now)
+    run(app, now + timedelta(hours=1), None)
+    assert max(app.stored["production"]) == datetime(
+        2026, 3, 28, 12, 40, tzinfo=LOCAL
+    )
 
 
-def test_day_without_curves(file):
-    app = App()
+def test_continues_each_meter_from_its_own_reading(app):
+    at = datetime(2026, 3, 28, tzinfo=LOCAL)
+    app.stored["production"][at - timedelta(days=1)] = 100.0
+    app.stored["battery_charge"][at] = 50.0
+    app.stored["battery_discharge"][at] = 40.0
+    run(app, datetime(2026, 3, 29, 3, 0, tzinfo=LOCAL), None)
+    midnight = datetime(2026, 3, 29, tzinfo=LOCAL)
+    d = cloud(date(2026, 3, 28))
+    assert app.stored["production"][midnight] == pytest.approx(106, abs=0.002)
+    assert app.stored["battery_charge"][midnight] == pytest.approx(
+        50 + d.charge_total, abs=0.002
+    )
 
+
+def test_first_reading_during_a_day(app):
+    """Entered by hand: only the energy after it counts."""
+    noon = datetime(2026, 3, 27, 12, 30, tzinfo=LOCAL)
+    for meter in METERS:
+        app.stored[meter][noon] = 1000.0
+    run(app, datetime(2026, 3, 28, 3, 0, tzinfo=LOCAL), None)
+    midnight = datetime(2026, 3, 28, tzinfo=LOCAL)
+    added = app.stored["production"][midnight] - 1000
+    assert 1 < added < 2
+
+
+def test_day_without_curves(app):
     async def fetch(day):
         return to_day({"solar_total": "1.5"}, {})
 
-    state = State.load(file, file.parent / "seed")
     now = datetime(2026, 3, 28, 12, 0, tzinfo=LOCAL)
-    asyncio.run(sync(state, now, fetch, app.send, lambda s: None))
-    assert list(app.stored["production"].values()) == [1.5]
+    asyncio.run(sync(app, now, fetch, START))
+    assert list(app.stored["production"].values()) == [0.0, 1.5]
 
 
-def test_reports_rejected_readings(file):
-    state = State.load(file, file.parent / "seed")
-
-    async def fetch(day):
-        return cloud(day, 720)
-
-    now = datetime(2026, 3, 27, 12, 0, tzinfo=LOCAL)
-    assert asyncio.run(
-        sync(state, now, fetch, lambda r: 2, lambda s: s.save(file))
-    )
-    assert not state.unsent
+def test_reports_rejected_readings(app):
+    app.rejects = 2
+    assert run(app, datetime(2026, 3, 27, 12, 0, tzinfo=LOCAL)) == 4
