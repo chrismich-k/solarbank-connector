@@ -19,6 +19,12 @@ updates:
     commit-message:
       prefix: fix
       include: scope
+    ignore:
+      # must match requires-python in pyproject.toml: change it by hand
+      - dependency-name: python
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
   - package-ecosystem: github-actions
     directory: /
     schedule:
