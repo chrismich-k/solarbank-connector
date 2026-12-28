@@ -26,26 +26,32 @@ The account must see exactly one system with one device.
 
 ## Usage
 
-Every start does one run and ends: it fetches everything since the last run
-and sends it. When and how often it runs is up to you.
+Every start does one run and ends: it asks meinSonnenstrom for the last
+readings, fetches everything since then from Anker and sends it. When and how
+often it runs is up to you.
 
-    docker run --rm --env-file .env \
-      -v solarbank-state:/state -v ./seed.json:/seed.json:ro \
-      ghcr.io/chrismich-k/solarbank-connector:<version>
+1. In meinSonnenstrom, create a device key for your PV system.
+2. Put the variables below into a file `.env` that only you can read.
+3. Start it:
 
-Set `SEED_FILE=/seed.json` and the Anker and app variables in `.env`. The
-container runs as user `nobody` (65534); a directory of your own mounted at
-`/state` must be writable for it. Never start two runs at once, or one state from two places:
-they would send different readings.
+       docker run --rm --env-file .env \
+         ghcr.io/chrismich-k/solarbank-connector:<version>
 
 | Variable | |
 | --- | --- |
 | `ANKER_USER`, `ANKER_PASSWORD`, `ANKER_COUNTRY` | Anker account, country as `DE`; best a second one the system is shared with |
-| `APP_URL` | meinSonnenstrom, without a trailing slash |
+| `APP_URL` | meinSonnenstrom, e.g. `https://example.org` |
 | `APP_KEY` | device key of the PV system (`msk_...`) |
-| `STATE_DIR` | directory that survives the runs; `/state` in the image |
-| `SEED_FILE` | state to start from while there is none, e.g. `/seed.json` |
-| `TMPDIR` | keeps the Anker login between the runs; `/state` in the image |
+| `START_DATE` | only for the first run: first day to load, e.g. `2026-01-01`; the meters start at zero there |
+
+A long history takes a while: about 15 seconds per day, one and a half hours
+per year. It can be interrupted, the next run continues.
+
+The connector stores nothing itself. To log in at Anker less often, keep its
+login in a volume: `-v solarbank-cache:/cache`.
+
+Send these three meters from one source only, and do not start two runs at
+once: the connector continues from whatever reading is the last one.
 
 The exit code is 1 if Anker or the app cannot be reached or the app rejects
 readings. The next run catches up.
@@ -56,22 +62,15 @@ readings. The next run catches up.
   into a `Day`: 20-minute curves and totals. Two queries per day, as the
   cloud allows about ten per minute. Support for other devices starts here.
 - `energy.py`: spreads the day's totals over the curves, as counters
-- `sync.py`: finishes all days since the last run, then sends today up to
-  the last complete 20 minutes. A day is finished from 2:00 on.
-- `main.py`: settings and the upload
+- `app.py`: gets the last readings from meinSonnenstrom and sends new ones
+- `sync.py`: finishes all days since the last readings, then sends today up
+  to the last complete 20 minutes. A day is finished from 2:00 on.
 
 Days and times are those of Europe/Berlin.
 
-The app never changes a stored reading, so every run continues from what was
-sent before. That is kept in `$STATE_DIR/state.json`. If it is lost, the days
-since the seed are calculated again: readings that were sent during a day may
-then differ, and the app rejects those.
-
-The seed has the same format. To start at zero with a day:
-
-    {"day": "2026-01-01", "sent": {},
-     "total": {"production": 0, "battery_charge": 0, "battery_discharge": 0},
-     "last": {"production": 0, "battery_charge": 0, "battery_discharge": 0}}
+The app never changes a stored reading. If a day has some already, the rest
+of its energy is spread over the rest of the curve, so the day's total is
+right. Gaps before the last reading are not filled.
 
 ## Development
 
@@ -79,7 +78,10 @@ The seed has the same format. To start at zero with a day:
     uv run ruff format . && uv run ruff check . && uv run ty check
     uv run pytest
 
-A tag `v1.2.3` builds and publishes the image `1.2.3`.
+Commits on `main` (squash merges: the PR's title) follow
+[Conventional Commits](https://www.conventionalcommits.org). release-please
+collects them in a release PR; merging it tags the version and publishes the
+image.
 
 ## License
 

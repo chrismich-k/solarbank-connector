@@ -33,14 +33,14 @@ class Day:
 
 
 @dataclass
-class Counters:
-    """`total`: exact energy, `last`: last reading, both by meter."""
+class Counter:
+    """How far a meter has got."""
 
-    total: dict[str, float]
-    last: dict[str, float]
-
-    def copy(self) -> Counters:
-        return Counters(dict(self.total), dict(self.last))
+    at: datetime  # of the last reading
+    energy: float
+    day: date  # first day that is not finished
+    # energy at the start of the day; None: no reading then
+    day_start: float | None
 
 
 def _steps(curve: Curve) -> list[float]:
@@ -92,53 +92,62 @@ def _day_energy(
     }
 
 
-def day_readings(
-    day: date, data: Day, counters: Counters, sent: Readings, now: int = DAY
-) -> Readings:
-    """All readings of a day. Raises `counters` by the day.
+def local_midnight(day: date) -> datetime:
+    return datetime.combine(day, time(), LOCAL).astimezone(UTC)
 
+
+def _continue(
+    counter: Counter,
+    times: list[datetime | None],
+    ends: list[int],
+    parts: list[float],
+    now: int,
+) -> list[tuple[datetime, float]]:
+    """New readings of a meter. Raises the counter to the last of them."""
+    is_open = [
+        end <= now and (at is None or at > counter.at)
+        for at, end in zip(times, ends, strict=True)
+    ]
+    if not any(is_open):
+        return []
+    shape = [p if o else 0.0 for p, o in zip(parts, is_open, strict=True)]
+    if counter.day_start is None:
+        rest = sum(shape)
+    else:
+        # a counter never runs back, also if an earlier reading of the day
+        # was a little too high
+        rest = max(0.0, counter.day_start + sum(parts) - counter.energy)
+    new = []
+    for at, is_new, part in zip(
+        times,
+        is_open,
+        _spread(rest, shape, [float(o) for o in is_open]),
+        strict=True,
+    ):
+        counter.energy += part
+        if at and is_new:
+            counter.at = at
+            new.append((at, round(counter.energy, 3)))
+    return new
+
+
+def new_readings(
+    day: date, data: Day, counters: dict[str, Counter], now: int = DAY
+) -> Readings:
+    """Readings of a day after the last ones. Raises the counters.
+
+    The app never changes a stored reading, so the rest of the day's energy
+    is spread over the rest of its curve.
     `now`: minute until which the totals count, if the day is not over.
-    `sent`: readings sent before; they stay as they are, as the app never
-    changes a stored reading, and the rest of the day continues from them.
     """
     ends, energy = _day_energy(data, now)
     times = [_utc(day, end) for end in ends]
-    total, last = counters.total, counters.last
     readings: Readings = {}
-    for meter, parts in energy.items():
-        state = total[meter]
-        # one by one: another order would round some readings differently
-        for part in parts:
-            total[meter] += part
-        done = list(sent.get(meter, []))
-        out = list(done)
-        since = done[-1][0] if done else None
-        if done:
-            state = done[-1][1]
-            is_open = [
-                end <= now and (at is None or at > done[-1][0])
-                for at, end in zip(times, ends, strict=True)
-            ]
-            # the rest in the shape of the rest of the curve
-            rest = max(0.0, total[meter] - state)
-            if any(is_open):
-                shape = [
-                    p if o else 0.0
-                    for p, o in zip(parts, is_open, strict=True)
-                ]
-                parts = _spread(rest, shape, [float(o) for o in is_open])
-            else:
-                parts = [0.0] * len(parts)
-        for end, at, part in zip(ends, times, parts, strict=True):
-            if end > now:
-                break
-            state += part
-            if at and (since is None or at > since):
-                # a counter never runs back, also if an earlier state was
-                # a little too high
-                last[meter] = max(round(state, 3), last[meter])
-                out.append((at, last[meter]))
-        if done:
-            last[meter] = max(last[meter], done[-1][1])
-        readings[meter] = out
+    for meter, counter in counters.items():
+        if counter.day > day:
+            continue
+        readings[meter] = _continue(counter, times, ends, energy[meter], now)
+        if now == DAY:
+            counter.day = day + timedelta(days=1)
+            counter.day_start = counter.energy
     return readings

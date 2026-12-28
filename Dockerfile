@@ -14,8 +14,8 @@ COPY --from=builder /app/.venv ./.venv
 ENV PATH="/app/.venv/bin:$PATH"
 
 # runs as an unprivileged user; all other env vars are set at runtime
-# a new volume takes over the owner
-RUN install -d -o nobody -g nogroup /state
-ENV STATE_DIR=/state TMPDIR=/state
+# keeps the login at Anker if a volume is mounted, which takes over the owner
+RUN install -d -o nobody -g nogroup /cache
+ENV TMPDIR=/cache
 USER nobody
 CMD ["python", "-m", "solarbank_connector.main"]

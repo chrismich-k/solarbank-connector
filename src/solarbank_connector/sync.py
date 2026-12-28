@@ -1,20 +1,19 @@
-"""Continues the meters day by day, from a state that survives the runs."""
+"""Continues the meters where the app has their last readings."""
 
-import json
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from pathlib import Path
-from typing import Any, Self
+from typing import Protocol
 
+from solarbank_connector.app import LastReadings
 from solarbank_connector.energy import (
     LOCAL,
     METERS,
-    Counters,
+    Counter,
     Day,
     Readings,
-    day_readings,
+    local_midnight,
+    new_readings,
 )
 
 log = logging.getLogger(__name__)
@@ -25,98 +24,67 @@ STEP = 20  # minutes between the points of Anker's curves
 COMPLETE_FROM_HOUR = 2
 
 
-def _dump(readings: Readings) -> dict[str, list[list[Any]]]:
-    return {
-        meter: [[at.isoformat(), energy] for at, energy in states]
-        for meter, states in readings.items()
-    }
+class NoStart(Exception):
+    pass
 
 
-def _load(data: dict[str, list[list[Any]]]) -> Readings:
-    return {
-        meter: [(datetime.fromisoformat(at), e) for at, e in states]
-        for meter, states in data.items()
-    }
+class AppLike(Protocol):
+    def last(self, until: datetime | None = None) -> LastReadings: ...
+    def send(self, readings: Readings) -> int: ...
 
 
-@dataclass
-class State:
-    day: date  # first day that is not finished
-    counters: Counters  # at the start of the day
-    sent: Readings = field(default_factory=dict)  # of the day so far
-    # Saved before they are sent: Anker may correct its values, so they
-    # could not be calculated again after a failure
-    unsent: Readings = field(default_factory=dict)
-
-    @classmethod
-    def load(cls, file: Path, seed: Path) -> Self:
-        if not file.exists():
-            log.info("no state yet, starting from the seed")
-            file = seed
-        data = json.loads(file.read_text())
-        if any(set(data[k]) != set(METERS) for k in ("total", "last")):
-            raise ValueError("state without all meters")
-        return cls(
-            date.fromisoformat(data["day"]),
-            Counters(data["total"], data["last"]),
-            _load(data["sent"]),
-            _load(data.get("unsent", {})),
-        )
-
-    def save(self, file: Path) -> None:
-        new = file.with_suffix(".tmp")
-        new.write_text(
-            json.dumps(
-                {
-                    "day": self.day.isoformat(),
-                    "total": self.counters.total,
-                    "last": self.counters.last,
-                    "sent": _dump(self.sent),
-                    "unsent": _dump(self.unsent),
-                }
-            )
-        )
-        new.replace(file)
-
-
-def _new(readings: Readings, sent: Readings) -> Readings:
-    return {m: r[len(sent.get(m, [])) :] for m, r in readings.items()}
+def _counters(app: AppLike) -> dict[str, Counter]:
+    counters = {}
+    for meter, (at, energy) in app.last().items():
+        if meter not in METERS:
+            continue
+        day = at.astimezone(LOCAL).date()
+        midnight = local_midnight(day)
+        before = app.last(until=midnight).get(meter)
+        # an older one says nothing about the energy of this day
+        start = before[1] if before and before[0] == midnight else None
+        counters[meter] = Counter(at, energy, day, start)
+    return counters
 
 
 async def sync(
-    state: State,
+    app: AppLike,
     now: datetime,
     fetch: Callable[[date], Awaitable[Day]],
-    send: Callable[[Readings], int],
-    save: Callable[[State], None],
+    start: date | None = None,
 ) -> int:
-    """Returns how many readings the app rejected."""
+    """`start`: first day of meters without readings.
+    Returns how many readings the app rejected."""
     now = now.astimezone(LOCAL)
     today = now.date()
     rejected = 0
 
-    def deliver() -> None:
+    def send(readings: Readings) -> None:
         nonlocal rejected
-        if any(state.unsent.values()):
-            save(state)
-            rejected += send(state.unsent)
-        # rejected ones, too: they would be rejected again
-        state.unsent = {}
-        save(state)
+        if any(readings.values()):
+            rejected += app.send(readings)
 
-    deliver()
-    while state.day < today:
-        yesterday = today - timedelta(days=1)
-        if state.day == yesterday and now.hour < COMPLETE_FROM_HOUR:
-            log.info("%s may not be complete yet", state.day)
+    counters = _counters(app)
+    missing = [meter for meter in METERS if meter not in counters]
+    if missing:
+        if start is None or start > today:
+            raise NoStart(
+                f"no readings of {', '.join(missing)} yet: set START_DATE to "
+                "the first day to load (not in the future)"
+            )
+        midnight = local_midnight(start)
+        send({meter: [(midnight, 0.0)] for meter in missing})
+        for meter in missing:
+            counters[meter] = Counter(midnight, 0.0, start, 0.0)
+
+    day = min(counter.day for counter in counters.values())
+    while day < today:
+        if day == today - timedelta(days=1) and now.hour < COMPLETE_FROM_HOUR:
+            log.info("%s may not be complete yet", day)
             return rejected
-        data = await fetch(state.day)
-        readings = day_readings(state.day, data, state.counters, state.sent)
-        state.unsent = _new(readings, state.sent)
-        log.info("%s is complete", state.day)
-        state.sent = {}
-        state.day += timedelta(days=1)
-        deliver()
+        send(new_readings(day, await fetch(day), counters))
+        log.info("%s is complete", day)
+        day += timedelta(days=1)
 
     # the newest step is left out: Anker may still change it
     minute = (now.hour * 60 + now.minute) // STEP * STEP
@@ -129,15 +97,11 @@ async def sync(
     until = now.replace(
         hour=minute // 60, minute=minute % 60, second=0, microsecond=0
     ) - timedelta(minutes=STEP)
-    # a copy: the day is not over
-    readings = day_readings(
-        today, data, state.counters.copy(), state.sent, minute
+    readings = new_readings(today, data, counters, minute)
+    send(
+        {
+            meter: [(at, energy) for at, energy in states if at <= until]
+            for meter, states in readings.items()
+        }
     )
-    readings = {
-        meter: [(at, energy) for at, energy in states if at <= until]
-        for meter, states in readings.items()
-    }
-    state.unsent = _new(readings, state.sent)
-    state.sent = readings
-    deliver()
     return rejected
