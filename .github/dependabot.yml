@@ -1,9 +1,14 @@
 version: 2
 updates:
+  # "fix" makes release-please release a new version, "chore" does not
   - package-ecosystem: uv
     directory: /
     schedule:
       interval: weekly
+    commit-message:
+      prefix: fix
+      prefix-development: chore
+      include: scope
     groups:
       minor-patch:
         update-types: [minor, patch]
@@ -11,7 +16,13 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    commit-message:
+      prefix: fix
+      include: scope
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
+    commit-message:
+      prefix: chore
+      include: scope
